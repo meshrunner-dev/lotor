@@ -125,7 +125,8 @@ func SentinelAttrs() []schema.Attr {
 	}
 }
 
-// SystemAttrs describes what this installation calls itself.
+// SystemAttrs describes the installation as a whole: what it calls
+// itself, how deep it logs, how often it writes.
 func SystemAttrs() []schema.Attr {
 	return []schema.Attr{
 		{Name: "name", Type: schema.String, Apply: schema.Hot,
@@ -133,6 +134,8 @@ func SystemAttrs() []schema.Attr {
 		{Name: "log_level", Type: schema.String, Apply: schema.Hot,
 			Enum: []string{"trace", "debug", "info", "warn", "error"},
 			Doc:  "how deep the journal speaks, applied live; empty takes the boot flag"},
+		{Name: "commit_interval", Type: schema.Duration,
+			Doc: "how long the mesh's own writes wait for the disk, applied at restart (unset takes 1m; 0 writes at once)"},
 	}
 }
 

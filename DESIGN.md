@@ -315,9 +315,9 @@ says so at startup — traceability includes configuration.
   persistence — embedded systems on write-fragile eMMC can keep them
   RAM-only. A future Prometheus exporter reads the same registry.
 - **The message journal is the sentinel's storage**: transiting frames
-  recorded (SQLite; RAM/tmpfs mode for eMMC), browsable from the web
-  UI, retained on disk for a long default — and entirely absent when
-  no sentinel runs.
+  recorded (SQLite, committed every `system.commit_interval`; RAM/tmpfs
+  mode for eMMC), browsable from the web UI, retained on disk for a long
+  default — and entirely absent when no sentinel runs.
 
 Frame judgements carry a compact `bus.Verdict` from the protocol's
 decision through the event bus. Transmit refusals share `bus.DropReason`

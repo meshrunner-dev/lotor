@@ -26,6 +26,7 @@ type Sentinel struct {
 	retention        time.Duration
 	metricsRetention time.Duration
 	maxFrames        int
+	commitInterval   time.Duration
 	journalPath      string
 	reported         uint64
 	dropWarnAt       time.Time
@@ -54,8 +55,9 @@ type txStamp struct {
 // ending at this emission, and how many rows at the front of the
 // window that hour has left behind. It leaves the stored window
 // untouched: the caller installs the emission with commitTxWindow once
-// the ledger and its metric commit, and a failed write must not leave
-// memory one emission ahead of the journal.
+// the ledger and its metric are in the batch, and a failed write must
+// not leave memory one emission ahead of the journal — commitNow
+// resumes the windows when a whole batch is lost.
 //
 // Answering with a count is what lets the window stay put. Handing back
 // the next window as a slice meant building it first — the whole hour
@@ -94,9 +96,10 @@ func (s *Sentinel) commitTxWindow(relay string, at time.Time, air time.Duration,
 }
 
 // Open prepares the journal. The path may be MemoryJournal for hosts
-// whose storage dislikes continuous writes.
+// whose storage dislikes continuous writes. A zero commitInterval
+// commits every event on its own.
 func Open(ctx context.Context, journalPath string, retention, metricsRetention time.Duration,
-	maxFrames int, b *bus.Bus, log *zap.Logger,
+	maxFrames int, commitInterval time.Duration, b *bus.Bus, log *zap.Logger,
 ) (*Sentinel, error) {
 	st, err := openStore(ctx, journalPath)
 	if err != nil {
@@ -114,7 +117,7 @@ func Open(ctx context.Context, journalPath string, retention, metricsRetention t
 	sen := &Sentinel{
 		store: st, bus: b,
 		log: log, retention: retention, metricsRetention: metricsRetention,
-		maxFrames: maxFrames, journalPath: journalPath,
+		maxFrames: maxFrames, commitInterval: commitInterval, journalPath: journalPath,
 	}
 	// Maintenance belongs before subscription: Open itself precedes
 	// every relay at assembly, whereas pruning at the head of Run left
@@ -265,9 +268,10 @@ func (s *Sentinel) Journal() (path string, retention time.Duration) {
 func (s *Sentinel) MetricsRetention() time.Duration { return s.metricsRetention }
 
 // Run consumes the bus until the context ends, then drains what the
-// subscription still buffers before closing the store — the last
-// frames of a session belong in the journal. Journal errors are
-// logged, never fatal: an ailing sentinel must not take relays down.
+// subscription still buffers and commits it before closing the store —
+// the last frames of a session belong in the journal. Journal errors
+// are logged, never fatal: an ailing sentinel must not take relays
+// down.
 func (s *Sentinel) Run(ctx context.Context) {
 	defer s.sub.Close()
 	defer func() { _ = s.store.Close() }()
@@ -276,6 +280,12 @@ func (s *Sentinel) Run(ctx context.Context) {
 	defer ticker.Stop()
 	healthTicker := time.NewTicker(healthLogEvery)
 	defer healthTicker.Stop()
+	var commitTick <-chan time.Time
+	if s.commitInterval > 0 {
+		commitTicker := time.NewTicker(s.commitInterval)
+		defer commitTicker.Stop()
+		commitTick = commitTicker.C
+	}
 
 	for {
 		select {
@@ -287,13 +297,17 @@ func (s *Sentinel) Run(ctx context.Context) {
 			dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), drainBudget)
 			s.drain(dctx)
 			cancel()
+			s.commitNow(context.WithoutCancel(ctx))
 			return
 		case ev, ok := <-s.sub.C:
 			if !ok {
+				s.commitNow(ctx)
 				return
 			}
-			s.Process(ctx, ev)
+			s.consume(ctx, ev)
 			s.reportDrops()
+		case <-commitTick:
+			s.commitNow(ctx)
 		case <-ticker.C:
 			s.pruneNow(ctx)
 			s.reportDrops()
@@ -408,10 +422,44 @@ func (s *Sentinel) Process(ctx context.Context, ev bus.Event) {
 	s.recordOutcome(ev, err)
 }
 
+// consume journals one event from the bus, committing it at once when
+// no commit interval batches it.
+func (s *Sentinel) consume(ctx context.Context, ev bus.Event) {
+	s.Process(ctx, ev)
+	if s.commitInterval <= 0 {
+		s.commitNow(ctx)
+	}
+}
+
 func (s *Sentinel) pruneNow(ctx context.Context) {
+	s.commitNow(ctx)
 	if err := s.store.prune(ctx, time.Now(), s.retention, s.metricsRetention, s.maxFrames); err != nil {
 		s.log.Warn("journal prune failed", zap.Error(err))
 	}
+}
+
+// commitNow writes the batch to disk. A refused commit loses all its
+// events: they count as failures, and the airtime windows resume from
+// what the journal kept.
+func (s *Sentinel) commitNow(ctx context.Context) {
+	n, err := s.store.commit(ctx)
+	if err == nil {
+		if n > 0 && s.degraded.CompareAndSwap(true, false) {
+			s.log.Info("journal recovered",
+				zap.Uint64("writes_failed", s.failures.Load()))
+		}
+		return
+	}
+	s.failures.Add(n)
+	s.lastErr.Store(err.Error())
+	s.lastFail.Store(time.Now().UnixMilli())
+	s.degraded.Store(true)
+	s.warnedAt = time.Now()
+	s.log.Warn("journal batch lost",
+		zap.Uint64("events", n),
+		zap.Uint64("failures", s.failures.Load()),
+		zap.Error(err))
+	s.seedTxWindows(ctx)
 }
 
 // healthLogEvery paces the degraded journal's own noise: a disk that
@@ -424,13 +472,10 @@ const healthLogEvery = 30 * time.Second
 // the FIRST failure logs at once, the rest fold into paced deltas,
 // and the recovery is announced — a journal that fell sick and got
 // better must say both, or a log rotation erases the whole episode.
+// Recovery waits for a commit: the batch says nothing about the disk.
 func (s *Sentinel) recordOutcome(ev bus.Event, err error) {
 	if err == nil {
 		s.writes.Add(1)
-		if s.degraded.CompareAndSwap(true, false) {
-			s.log.Info("journal recovered",
-				zap.Uint64("writes_failed", s.failures.Load()))
-		}
 		return
 	}
 	s.failures.Add(1)

@@ -1269,6 +1269,11 @@ func (m *manager) systemTraces() []config.Trace {
 			Key: attrLogLevel, Value: logging.LevelName(m.logKnob.Level()), Source: levelSource,
 		})
 	}
+	if m.file.System != nil && m.file.System.CommitInterval != nil {
+		rows = append(rows, config.Trace{
+			Key: attrCommitInterval, Value: m.file.System.CommitInterval.String(), Source: sourceConfig,
+		})
+	}
 	return rows
 }
 
@@ -1687,7 +1692,7 @@ func (m *manager) applyTyped(ctx context.Context, kind, name string,
 		return "applied — application " + name + " radio attachment updated", nil
 	}
 	if relayName == "" {
-		return m.applyWithoutRelay(kind, name, next), nil
+		return m.applyWithoutRelay(kind, name, next) + restartNote(change), nil
 	}
 	m.stopRelay(relayName)
 	// The successor lives as long as the daemon, not as long as the
@@ -3336,19 +3341,24 @@ func applySystemChanges(next *config.File,
 		sys = *next.System
 	}
 	for attr, v := range typed {
-		text, err := asString(attr, v)
-		if err != nil {
-			return nil, err
-		}
+		var err error
 		switch attr {
 		case attrName:
 			change[attr] = confdb.Change{Old: orNil(sys.Name), New: v}
-			sys.Name = text
+			sys.Name, err = asString(attr, v)
 		case attrLogLevel:
 			change[attr] = confdb.Change{Old: orNil(sys.LogLevel), New: v}
-			sys.LogLevel = text
+			sys.LogLevel, err = asString(attr, v)
+		case attrCommitInterval:
+			change[attr] = confdb.Change{Old: orNilDuration(sys.CommitInterval), New: v}
+			var d time.Duration
+			d, err = asDuration(attr, v)
+			sys.CommitInterval = &d
 		default:
-			return nil, fmt.Errorf("no attribute %q here", attr)
+			err = fmt.Errorf("no attribute %q here", attr)
+		}
+		if err != nil {
+			return nil, err
 		}
 	}
 	for _, attr := range unset {
@@ -3359,6 +3369,9 @@ func applySystemChanges(next *config.File,
 		case attrLogLevel:
 			change[attr] = confdb.Change{Old: orNil(sys.LogLevel)}
 			sys.LogLevel = ""
+		case attrCommitInterval:
+			change[attr] = confdb.Change{Old: orNilDuration(sys.CommitInterval)}
+			sys.CommitInterval = nil
 		default:
 			return nil, fmt.Errorf("no attribute %q here", attr)
 		}
@@ -3369,6 +3382,18 @@ func applySystemChanges(next *config.File,
 
 // attrLogLevel is the system knob an investigation turns live.
 const attrLogLevel = "log_level"
+
+// attrCommitInterval is the system knob the services read once, when
+// they open.
+const attrCommitInterval = "commit_interval"
+
+// restartNote names what a hot-applied change leaves for the restart.
+func restartNote(change map[string]confdb.Change) string {
+	if _, ok := change[attrCommitInterval]; ok {
+		return "; commit_interval takes effect when the daemon restarts"
+	}
+	return ""
+}
 
 // attrListen is the address attribute the listener singletons share.
 const attrListen = "listen"
@@ -3470,6 +3495,13 @@ func orNilInt(n int) any {
 		return nil
 	}
 	return n
+}
+
+func orNilDuration(d *time.Duration) any {
+	if d == nil {
+		return nil
+	}
+	return d.String()
 }
 
 // objectSection extracts the stored shape of one object.

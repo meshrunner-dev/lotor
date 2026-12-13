@@ -264,7 +264,8 @@ func TestNameMigrationLeavesSingletonKeysAlone(t *testing.T) {
 		t.Fatalf("a renamed singleton survived removal: %+v", empty)
 	}
 
-	newSystem := config.System{Name: "new"}
+	commitInterval := 30 * time.Second
+	newSystem := config.System{Name: "new", CommitInterval: &commitInterval}
 	newCLI := config.CLI{Listen: "127.0.0.1:2424"}
 	newSentinel := config.Sentinel{Journal: ":memory:", Retention: 2 * time.Hour}
 	newUpdate := config.Update{Channel: "beta"}
@@ -293,7 +294,8 @@ func TestNameMigrationLeavesSingletonKeysAlone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.System == nil || *got.System != newSystem ||
+	if got.System == nil || got.System.Name != newSystem.Name ||
+		got.System.CommitInterval == nil || *got.System.CommitInterval != commitInterval ||
 		got.CLI == nil || got.CLI.Listen != newCLI.Listen ||
 		got.Sentinel == nil || got.Sentinel.Journal != newSentinel.Journal ||
 		got.Sentinel.Retention != newSentinel.Retention ||

@@ -17,7 +17,7 @@ import (
 
 func testSentinel(t *testing.T) *Sentinel {
 	t.Helper()
-	s, err := Open(context.Background(), MemoryJournal, time.Hour, 0, 0, bus.New(), zap.NewNop())
+	s, err := Open(context.Background(), MemoryJournal, time.Hour, 0, 0, time.Minute, bus.New(), zap.NewNop())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,7 +159,7 @@ func TestRelayStatesJournalled(t *testing.T) {
 
 	var n int
 	var atMS int64
-	if err := s.store.db.QueryRowContext(context.Background(),
+	if err := s.store.reader().QueryRowContext(context.Background(),
 		`SELECT COUNT(*), MAX(at_ms) FROM relay_states WHERE relay = 'meshcore-868' AND state = 'error'`,
 	).Scan(&n, &atMS); err != nil {
 		t.Fatal(err)
@@ -216,7 +216,7 @@ func TestNoiseFloorKeepsOnlyTheLastMeasure(t *testing.T) {
 	var n int
 	var atMS int64
 	var dbm, spread float64
-	if err := s.store.db.QueryRowContext(context.Background(),
+	if err := s.store.reader().QueryRowContext(context.Background(),
 		`SELECT COUNT(*), MAX(at_ms), MAX(dbm), MAX(spread_db) FROM noise_floor WHERE relay = 'meshcore-868'`,
 	).Scan(&n, &atMS, &dbm, &spread); err != nil {
 		t.Fatal(err)
@@ -227,7 +227,7 @@ func TestNoiseFloorKeepsOnlyTheLastMeasure(t *testing.T) {
 	}
 
 	var spreadPoints int
-	if err := s.store.db.QueryRowContext(context.Background(),
+	if err := s.store.reader().QueryRowContext(context.Background(),
 		`SELECT COUNT(*) FROM metrics_raw WHERE series = 'noise_spread'`,
 	).Scan(&spreadPoints); err != nil {
 		t.Fatal(err)
@@ -242,7 +242,7 @@ func TestNoiseFloorEventRollsBackAsAWhole(t *testing.T) {
 	ctx := context.Background()
 	// Fail the third projection of the event. Without one transaction,
 	// the latest row and the floor series survived while spread did not.
-	if _, err := s.store.db.ExecContext(ctx, `
+	if _, err := s.store.reader().ExecContext(ctx, `
 		CREATE TRIGGER fail_noise_spread BEFORE INSERT ON metrics_raw
 		WHEN NEW.series = 'noise_spread'
 		BEGIN SELECT RAISE(FAIL, 'forced noise spread failure'); END;`); err != nil {
@@ -257,7 +257,7 @@ func TestNoiseFloorEventRollsBackAsAWhole(t *testing.T) {
 		"metrics": `SELECT COUNT(*) FROM metrics_raw`,
 	} {
 		var n int
-		if err := s.store.db.QueryRowContext(ctx, query).Scan(&n); err != nil {
+		if err := s.store.reader().QueryRowContext(ctx, query).Scan(&n); err != nil {
 			t.Fatal(err)
 		}
 		if n != 0 {
@@ -292,7 +292,7 @@ func TestMetricsRollUpThroughTheTiers(t *testing.T) {
 	for table, dst := range map[string]*int{
 		"metrics_raw": &rawN, "metrics_hourly": &hourlyN, "metrics_daily": &dailyN,
 	} {
-		if err := s.store.db.QueryRowContext(ctx,
+		if err := s.store.reader().QueryRowContext(ctx,
 			`SELECT COUNT(*) FROM `+table).Scan(dst); err != nil {
 			t.Fatal(err)
 		}
@@ -463,7 +463,7 @@ func TestTxLedgerAndDrops(t *testing.T) {
 	}
 
 	var airtime float64
-	if err := s.store.db.QueryRowContext(ctx,
+	if err := s.store.reader().QueryRowContext(ctx,
 		`SELECT value FROM metrics_raw WHERE series = 'tx_airtime'`).Scan(&airtime); err != nil {
 		t.Fatal(err)
 	}
@@ -479,7 +479,7 @@ func TestSentEventAndAirtimeWindowCommitTogether(t *testing.T) {
 	s.Process(ctx, bus.FrameSent{
 		Relay: "r", Correlation: correlation.New(), At: at, Kind: "first", Airtime: time.Second,
 	})
-	if _, err := s.store.db.ExecContext(ctx, `
+	if _, err := s.store.reader().ExecContext(ctx, `
 		CREATE TRIGGER fail_tx_airtime BEFORE INSERT ON metrics_raw
 		WHEN NEW.series = 'tx_airtime'
 		BEGIN SELECT RAISE(FAIL, 'forced airtime failure'); END;`); err != nil {
@@ -491,7 +491,7 @@ func TestSentEventAndAirtimeWindowCommitTogether(t *testing.T) {
 	if len(s.txWindows["r"]) != 1 {
 		t.Fatalf("failed write advanced RAM window to %d emissions", len(s.txWindows["r"]))
 	}
-	if _, err := s.store.db.ExecContext(ctx, `DROP TRIGGER fail_tx_airtime`); err != nil {
+	if _, err := s.store.reader().ExecContext(ctx, `DROP TRIGGER fail_tx_airtime`); err != nil {
 		t.Fatal(err)
 	}
 	s.Process(ctx, bus.FrameSent{
@@ -499,10 +499,10 @@ func TestSentEventAndAirtimeWindowCommitTogether(t *testing.T) {
 	})
 
 	var txRows, metricRows int
-	if err := s.store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM tx`).Scan(&txRows); err != nil {
+	if err := s.store.reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM tx`).Scan(&txRows); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.store.db.QueryRowContext(ctx,
+	if err := s.store.reader().QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM metrics_raw WHERE series = 'tx_airtime'`).Scan(&metricRows); err != nil {
 		t.Fatal(err)
 	}
@@ -510,7 +510,7 @@ func TestSentEventAndAirtimeWindowCommitTogether(t *testing.T) {
 		t.Fatalf("ledger/metrics rows = %d/%d, want 2/2", txRows, metricRows)
 	}
 	var lastWindow float64
-	if err := s.store.db.QueryRowContext(ctx,
+	if err := s.store.reader().QueryRowContext(ctx,
 		`SELECT value FROM metrics_raw WHERE series = 'tx_airtime' ORDER BY at_ms DESC LIMIT 1`,
 	).Scan(&lastWindow); err != nil {
 		t.Fatal(err)
@@ -537,7 +537,7 @@ func TestOpenPrunesBeforeItSubscribes(t *testing.T) {
 	}
 
 	b := bus.New()
-	s, err := Open(ctx, path, time.Hour, 0, 0, b, zap.NewNop())
+	s, err := Open(ctx, path, time.Hour, 0, 0, time.Minute, b, zap.NewNop())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -946,5 +946,89 @@ func TestTightenJournalRefusesWhatIsNotARegularFile(t *testing.T) {
 	}
 	if st, _ := os.Stat(target); st.Mode().Perm() != 0o644 {
 		t.Errorf("the sidecar chmod travelled through the symlink: %o", st.Mode().Perm())
+	}
+}
+
+func TestJournalReachesTheDiskOncePerBatch(t *testing.T) {
+	// The batch keeps events off the flash until it commits, and a
+	// reader sees them through it all the same.
+	ctx := context.Background()
+	path := t.TempDir() + "/journal.db"
+	s, err := Open(ctx, path, time.Hour, 0, 0, time.Minute, bus.New(), zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.store.Close() })
+	for range 3 {
+		s.Process(ctx, bus.FrameJudged{Relay: "r", Correlation: correlation.New(), At: time.Now()})
+	}
+	disk, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = disk.Close() }()
+	onDisk := func() int {
+		var n int
+		if err := disk.QueryRowContext(ctx, `SELECT COUNT(*) FROM frames`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if n := onDisk(); n != 0 {
+		t.Errorf("%d frames on disk before the commit", n)
+	}
+	if n, err := s.FrameCount(ctx); err != nil || n != 3 {
+		t.Errorf("reader sees %d frames (%v), want 3", n, err)
+	}
+	s.commitNow(ctx)
+	if n := onDisk(); n != 3 {
+		t.Errorf("%d frames on disk after the commit, want 3", n)
+	}
+}
+
+func TestTheBatchOutlivesTheDaemonContext(t *testing.T) {
+	// The daemon's context ends before the store closes; a batch begun
+	// under it must not be rolled back with it.
+	path := t.TempDir() + "/journal.db"
+	s, err := Open(context.Background(), path, time.Hour, 0, 0, time.Minute, bus.New(), zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	s.Process(ctx, bus.FrameJudged{Relay: "r", Correlation: correlation.New(), At: time.Now()})
+	cancel()
+	if err := s.store.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	st, err := openStore(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	if n, err := st.FrameCount(context.Background()); err != nil || n != 1 {
+		t.Errorf("%d frames after shutdown (%v), want 1", n, err)
+	}
+}
+
+func TestAZeroCommitIntervalCommitsEveryEvent(t *testing.T) {
+	ctx := context.Background()
+	path := t.TempDir() + "/journal.db"
+	s, err := Open(ctx, path, time.Hour, 0, 0, 0, bus.New(), zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.store.Close() })
+	s.consume(ctx, bus.FrameJudged{Relay: "r", Correlation: correlation.New(), At: time.Now()})
+	disk, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = disk.Close() }()
+	var n int
+	if err := disk.QueryRowContext(ctx, `SELECT COUNT(*) FROM frames`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Errorf("%d frames on disk, want the event committed at once", n)
 	}
 }

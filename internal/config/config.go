@@ -304,7 +304,24 @@ type System struct {
 	// LogLevel, when set, overrides the boot flag while the daemon
 	// runs — the knob an investigation turns without a restart.
 	LogLevel string `yaml:"log_level"`
+	// CommitInterval is how long what the mesh writes on its own waits
+	// to reach the disk together: what a power cut can lose, against
+	// what the flash wears. Unset takes DefaultCommitInterval; zero
+	// writes each change on its own.
+	CommitInterval *time.Duration `yaml:"commit_interval"`
 }
+
+// CommitEvery resolves CommitInterval, absent block included.
+func (s *System) CommitEvery() time.Duration {
+	if s == nil || s.CommitInterval == nil {
+		return DefaultCommitInterval
+	}
+	return *s.CommitInterval
+}
+
+// DefaultCommitInterval writes a page touched by a minute of traffic
+// once.
+const DefaultCommitInterval = time.Minute
 
 // MQTT is one broker connection the daemon observes the mesh into,
 // layered like a radio: a community-broker preset as the base, the
@@ -540,6 +557,9 @@ func (f *File) Validate(requireRelays bool) error {
 		return err
 	}
 	f.defaultListeners()
+	if f.System != nil && f.System.CommitInterval != nil && *f.System.CommitInterval < 0 {
+		return fmt.Errorf("system: negative commit_interval %s", *f.System.CommitInterval)
+	}
 	if f.Sentinel != nil {
 		return f.Sentinel.validate()
 	}

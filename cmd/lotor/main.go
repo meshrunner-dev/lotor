@@ -830,14 +830,15 @@ func startSentinel(ctx, journalCtx context.Context, f *config.File,
 		return nil, nil //nolint:nilnil // absence is the configured mode, not a fault
 	}
 	sent, err := sentinel.Open(ctx, f.Sentinel.Journal, f.Sentinel.Retention,
-		f.Sentinel.MetricsRetention, f.Sentinel.MaxFrames, b, log)
+		f.Sentinel.MetricsRetention, f.Sentinel.MaxFrames, f.System.CommitEvery(), b, log)
 	if err != nil {
 		return nil, fmt.Errorf("sentinel: %w", err)
 	}
 	journal.Go(func() { sent.Run(journalCtx) })
 	log.Info("sentinel journalling",
 		zap.String("journal", f.Sentinel.Journal),
-		zap.Duration("retention", f.Sentinel.Retention))
+		zap.Duration("retention", f.Sentinel.Retention),
+		zap.Duration("commit_interval", f.System.CommitEvery()))
 	return sent, nil
 }
 

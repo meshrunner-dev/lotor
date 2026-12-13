@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sync"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -168,8 +169,88 @@ type Frame struct {
 
 // store is the journal's SQLite backend. A single connection serialises
 // writers; the mesh's frame rate is nowhere near a bottleneck.
+//
+// Writes are grouped into one transaction, the batch, committed every
+// commit interval: a transaction per event would rewrite every page it
+// touches, and wear the flash. Readers query through the batch, so
+// they see what the disk does not have yet; mu guards it against the
+// commit.
 type store struct {
 	db *sql.DB
+
+	mu      sync.Mutex
+	batch   *sql.Tx
+	pending uint64 // events the batch holds, counted as failures if it is lost
+}
+
+// sqlConn is the common read and write face of *sql.DB and *sql.Tx.
+type sqlConn interface {
+	sqlExecer
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// reader is where a query runs: the open batch, or the database when
+// none is open. The caller holds mu.
+func (s *store) reader() sqlConn {
+	if s.batch != nil {
+		return s.batch
+	}
+	return s.db
+}
+
+// write runs one event's statements inside the batch. The savepoint
+// undoes a failed event alone and keeps the rest of the batch.
+func (s *store) write(ctx context.Context, fn func(sqlExecer) error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.batch == nil {
+		// Detached: database/sql rolls a transaction back when its
+		// context ends, and the batch must survive shutdown.
+		tx, err := s.db.BeginTx(context.WithoutCancel(ctx), nil)
+		if err != nil {
+			return err
+		}
+		s.batch = tx
+	}
+	if _, err := s.batch.ExecContext(ctx, `SAVEPOINT event`); err != nil {
+		return err
+	}
+	if err := fn(s.batch); err != nil {
+		// If SQLite dropped the transaction, these fail and the
+		// commit reports the loss.
+		_, _ = s.batch.ExecContext(ctx, `ROLLBACK TO event`)
+		_, _ = s.batch.ExecContext(ctx, `RELEASE event`)
+		return err
+	}
+	if _, err := s.batch.ExecContext(ctx, `RELEASE event`); err != nil {
+		return err
+	}
+	s.pending++
+	return nil
+}
+
+// commit writes the batch to disk and answers how many events it held.
+func (s *store) commit(ctx context.Context) (uint64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n, err := s.commitLocked()
+	if err != nil {
+		// A refused COMMIT can leave SQLite inside the transaction,
+		// and no batch could begin again.
+		_, _ = s.db.ExecContext(ctx, `ROLLBACK`)
+	}
+	return n, err
+}
+
+func (s *store) commitLocked() (uint64, error) {
+	if s.batch == nil {
+		return 0, nil
+	}
+	n := s.pending
+	err := s.batch.Commit()
+	s.batch, s.pending = nil, 0
+	return n, err
 }
 
 // tightenJournal births a missing journal 0600 and CORRECTS an
@@ -415,58 +496,56 @@ func tableColumns(ctx context.Context, db *sql.DB, table string) (map[string]boo
 // longer strand a row without its verdict or a verdict without its
 // reception — the two halves of the old heard/judged pair.
 func (s *store) insertObserved(ctx context.Context, f Frame) error {
-	_, err := s.db.ExecContext(ctx,
-		`INSERT OR REPLACE INTO frames (corr, relay, at_ms, bytes, rssi_dbm, snr_db, airtime_ms,
-		        signal_dbm, freq_err_hz, binding, caused_by, ptype, route, scope, path_len,
-		        verdict, duplicate_of, node, pubkey, detail)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		f.Correlation, f.Relay, f.At.UnixMilli(), f.Bytes, f.RSSI, f.SNR,
-		float64(f.Airtime)/float64(time.Millisecond), f.SignalRSSI, f.FreqErrHz,
-		f.Binding, f.CausedBy,
-		f.Type, f.Route, f.Scope, f.PathLen, f.Verdict, f.DuplicateOf,
-		f.Node, f.PubKey, f.Detail)
-	return err
+	return s.write(ctx, func(ex sqlExecer) error {
+		_, err := ex.ExecContext(ctx,
+			`INSERT OR REPLACE INTO frames (corr, relay, at_ms, bytes, rssi_dbm, snr_db, airtime_ms,
+			        signal_dbm, freq_err_hz, binding, caused_by, ptype, route, scope, path_len,
+			        verdict, duplicate_of, node, pubkey, detail)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			f.Correlation, f.Relay, f.At.UnixMilli(), f.Bytes, f.RSSI, f.SNR,
+			float64(f.Airtime)/float64(time.Millisecond), f.SignalRSSI, f.FreqErrHz,
+			f.Binding, f.CausedBy,
+			f.Type, f.Route, f.Scope, f.PathLen, f.Verdict, f.DuplicateOf,
+			f.Node, f.PubKey, f.Detail)
+		return err
+	})
 }
 
 // recordCorrupt counts a corrupt reception. One aggregate row per
 // relay: a noise storm publishes thousands of these, and the archive's
 // job is to make the storm visible, not to spend the journal on it.
 func (s *store) recordCorrupt(ctx context.Context, at time.Time, relay, errText string) error {
-	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO noise (relay, count, last_at_ms, last_err) VALUES (?, 1, ?, ?)
-		 ON CONFLICT(relay) DO UPDATE SET
-		   count = count + 1, last_at_ms = excluded.last_at_ms,
-		   last_err = excluded.last_err`,
-		relay, at.UnixMilli(), errText,
-	)
-	return err
+	return s.write(ctx, func(ex sqlExecer) error {
+		_, err := ex.ExecContext(ctx,
+			`INSERT INTO noise (relay, count, last_at_ms, last_err) VALUES (?, 1, ?, ?)
+			 ON CONFLICT(relay) DO UPDATE SET
+			   count = count + 1, last_at_ms = excluded.last_at_ms,
+			   last_err = excluded.last_err`,
+			relay, at.UnixMilli(), errText,
+		)
+		return err
+	})
 }
 
-// recordNoiseFloor keeps the latest measure and both history series in
-// one transaction. They are three projections of one bus event: a
-// partial write would make the live status and consolidated history
-// disagree about a measurement that only happened once.
+// recordNoiseFloor keeps the latest measure and both history series as
+// one event. They are three projections of one bus event: a partial
+// write would make the live status and consolidated history disagree
+// about a measurement that only happened once.
 func (s *store) recordNoiseFloor(ctx context.Context, at time.Time, relay string, dbm, spreadDB float64) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO noise_floor (relay, at_ms, dbm, spread_db) VALUES (?, ?, ?, ?)
-		 ON CONFLICT(relay) DO UPDATE SET
-		   at_ms = excluded.at_ms, dbm = excluded.dbm, spread_db = excluded.spread_db`,
-		relay, at.UnixMilli(), dbm, spreadDB,
-	); err != nil {
-		return err
-	}
-	if err := insertMetricWith(ctx, tx, "noise_floor", relay, at, dbm); err != nil {
-		return err
-	}
-	if err := insertMetricWith(ctx, tx, "noise_spread", relay, at, spreadDB); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return s.write(ctx, func(ex sqlExecer) error {
+		if _, err := ex.ExecContext(ctx,
+			`INSERT INTO noise_floor (relay, at_ms, dbm, spread_db) VALUES (?, ?, ?, ?)
+			 ON CONFLICT(relay) DO UPDATE SET
+			   at_ms = excluded.at_ms, dbm = excluded.dbm, spread_db = excluded.spread_db`,
+			relay, at.UnixMilli(), dbm, spreadDB,
+		); err != nil {
+			return err
+		}
+		if err := insertMetricWith(ctx, ex, "noise_floor", relay, at, dbm); err != nil {
+			return err
+		}
+		return insertMetricWith(ctx, ex, "noise_spread", relay, at, spreadDB)
+	})
 }
 
 // The metrics tiers, RRD-style but in SQL: raw points age into hourly
@@ -483,7 +562,9 @@ const (
 
 // insertMetric records one raw point of a series.
 func (s *store) insertMetric(ctx context.Context, series, relay string, at time.Time, value float64) error {
-	return insertMetricWith(ctx, s.db, series, relay, at, value)
+	return s.write(ctx, func(ex sqlExecer) error {
+		return insertMetricWith(ctx, ex, series, relay, at, value)
+	})
 }
 
 // sqlExecer is the common write face of *sql.DB and *sql.Tx.
@@ -587,6 +668,8 @@ type MetricBucket struct {
 // oldest first, across every tier: daily and hourly rows as stored,
 // raw points consolidated per hour on the fly — one uniform shape.
 func (s *store) MetricHistory(ctx context.Context, series, relay string, since time.Time) ([]MetricBucket, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	q := `SELECT at_ms, min, avg, max, n FROM metrics_daily
 	        WHERE series = ?1 AND relay = ?2 AND at_ms >= ?3
 	      UNION ALL
@@ -598,7 +681,7 @@ func (s *store) MetricHistory(ctx context.Context, series, relay string, since t
 	        WHERE series = ?1 AND relay = ?2 AND at_ms >= ?3
 	        GROUP BY (at_ms/?4)*?4
 	      ORDER BY at_ms`
-	rows, err := s.db.QueryContext(ctx, q, series, relay, since.UnixMilli(), hourMS)
+	rows, err := s.reader().QueryContext(ctx, q, series, relay, since.UnixMilli(), hourMS)
 	if err != nil {
 		return nil, err
 	}
@@ -626,7 +709,9 @@ type Noise struct {
 
 // Noise lists each relay's tally, most recently noisy first.
 func (s *store) Noise(ctx context.Context) ([]Noise, error) {
-	rows, err := s.db.QueryContext(ctx,
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rows, err := s.reader().QueryContext(ctx,
 		`SELECT relay, count, last_at_ms, last_err FROM noise ORDER BY last_at_ms DESC`)
 	if err != nil {
 		return nil, err
@@ -646,19 +731,23 @@ func (s *store) Noise(ctx context.Context) ([]Noise, error) {
 }
 
 func (s *store) insertRelayState(ctx context.Context, at time.Time, relay, state, errText string) error {
-	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO relay_states (at_ms, relay, state, err) VALUES (?, ?, ?, ?)`,
-		at.UnixMilli(), relay, state, errText,
-	)
-	return err
+	return s.write(ctx, func(ex sqlExecer) error {
+		_, err := ex.ExecContext(ctx,
+			`INSERT INTO relay_states (at_ms, relay, state, err) VALUES (?, ?, ?, ?)`,
+			at.UnixMilli(), relay, state, errText,
+		)
+		return err
+	})
 }
 
 func (s *store) insertObserverState(ctx context.Context, at time.Time, observer, state, cause string) error {
-	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO observer_states (at_ms, observer, state, cause) VALUES (?, ?, ?, ?)`,
-		at.UnixMilli(), observer, state, cause,
-	)
-	return err
+	return s.write(ctx, func(ex sqlExecer) error {
+		_, err := ex.ExecContext(ctx,
+			`INSERT INTO observer_states (at_ms, observer, state, cause) VALUES (?, ?, ?, ?)`,
+			at.UnixMilli(), observer, state, cause,
+		)
+		return err
+	})
 }
 
 // StateTransition is one lifecycle fact from either supervised world.
@@ -676,10 +765,12 @@ type StateTransition struct {
 // first. The tables are separate write models but one operator
 // timeline: a broker loss beside a relay bounce is the useful answer.
 func (s *store) StateHistory(ctx context.Context, since time.Time, limit int) ([]StateTransition, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if limit <= 0 {
 		return nil, nil
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.reader().QueryContext(ctx, `
 		SELECT at_ms, kind, name, state, cause FROM (
 		  SELECT at_ms, 'relay' AS kind, relay AS name, state, err AS cause
 		    FROM relay_states WHERE at_ms >= ?
@@ -708,10 +799,16 @@ func (s *store) StateHistory(ctx context.Context, since time.Time, limit int) ([
 // is set, everything beyond the newest maxFrames rows — the journal is
 // bounded in time always and in size when asked. The metrics tiers age
 // in the same pass. Freed pages go back to the filesystem where
-// auto_vacuum applies.
+// auto_vacuum applies. The batch commits first: it holds the only
+// connection.
 func (s *store) prune(ctx context.Context, now time.Time,
 	retention, metricsRetention time.Duration, maxFrames int,
 ) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, err := s.commitLocked(); err != nil {
+		return err
+	}
 	cutoff := now.Add(-retention).UnixMilli()
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM frames WHERE at_ms < ?`, cutoff); err != nil {
 		return err
@@ -797,13 +894,20 @@ func (fq FrameQuery) query(base string) (string, []any) {
 // Filtering happens in SQL: a busy channel cannot starve a filtered
 // view, and the correlation prefix is an index range, not a LIKE.
 func (s *store) RecentFrames(ctx context.Context, fq FrameQuery) ([]Frame, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.recentFrames(ctx, fq)
+}
+
+// recentFrames is RecentFrames for a caller already holding mu.
+func (s *store) recentFrames(ctx context.Context, fq FrameQuery) ([]Frame, error) {
 	q, args := fq.query(`SELECT corr, relay, at_ms, bytes, rssi_dbm, snr_db, airtime_ms, signal_dbm, freq_err_hz,
 	             binding, caused_by, ptype, route, scope, path_len, verdict, duplicate_of, node, pubkey, detail
 	      FROM frames WHERE 1=1`)
 	q += ` ORDER BY at_ms DESC LIMIT ?`
 	args = append(args, fq.Limit)
 
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := s.reader().QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -849,10 +953,12 @@ type Node struct {
 // heard first. Name and type come from the freshest advert that
 // carried them.
 func (s *store) Nodes(ctx context.Context) ([]Node, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	// The directory is built from verified adverts only: name and type
 	// come from the freshest ADVERT row, and rows of other types never
 	// contribute a key. The pubkey index carries the subqueries.
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.reader().QueryContext(ctx, `
 		SELECT f.pubkey,
 		       (SELECT node FROM frames n WHERE n.pubkey = f.pubkey
 		          AND n.ptype = 'ADVERT' AND n.node != '' ORDER BY n.at_ms DESC LIMIT 1),
@@ -893,7 +999,9 @@ func (s *store) Nodes(ctx context.Context) ([]Node, error) {
 // co-located relay use distinct correlations; caused_by keeps that causal edge
 // queryable from the emitting side as well as visible on the receiving side.
 func (s *store) Chain(ctx context.Context, correlationPrefix string) ([]Frame, error) {
-	own, err := s.RecentFrames(ctx, FrameQuery{CorrelationPrefix: correlationPrefix, Limit: 16})
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	own, err := s.recentFrames(ctx, FrameQuery{CorrelationPrefix: correlationPrefix, Limit: 16})
 	if err != nil {
 		return nil, err
 	}
@@ -918,7 +1026,7 @@ func (s *store) Chain(ctx context.Context, correlationPrefix string) ([]Frame, e
 	for _, f := range own {
 		root := f
 		if f.DuplicateOf != "" {
-			orig, err := s.RecentFrames(ctx, FrameQuery{CorrelationPrefix: f.DuplicateOf, Limit: 1})
+			orig, err := s.recentFrames(ctx, FrameQuery{CorrelationPrefix: f.DuplicateOf, Limit: 1})
 			if err != nil {
 				return nil, err
 			}
@@ -939,7 +1047,7 @@ func (s *store) Chain(ctx context.Context, correlationPrefix string) ([]Frame, e
 
 func (s *store) causedBy(ctx context.Context, prefix string) ([]Frame, error) {
 	lo, hi := prefixRange(prefix)
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.reader().QueryContext(ctx,
 		`SELECT corr FROM frames WHERE caused_by >= ? AND caused_by < ? ORDER BY at_ms`, lo, hi)
 	if err != nil {
 		return nil, err
@@ -958,7 +1066,7 @@ func (s *store) causedBy(ctx context.Context, prefix string) ([]Frame, error) {
 	}
 	var out []Frame
 	for _, id := range correlations {
-		frames, err := s.RecentFrames(ctx, FrameQuery{CorrelationPrefix: id, Limit: 1})
+		frames, err := s.recentFrames(ctx, FrameQuery{CorrelationPrefix: id, Limit: 1})
 		if err != nil {
 			return nil, err
 		}
@@ -968,7 +1076,7 @@ func (s *store) causedBy(ctx context.Context, prefix string) ([]Frame, error) {
 }
 
 func (s *store) duplicatesOf(ctx context.Context, short string) ([]Frame, error) {
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.reader().QueryContext(ctx,
 		`SELECT corr FROM frames WHERE duplicate_of = ? ORDER BY at_ms`, short)
 	if err != nil {
 		return nil, err
@@ -987,7 +1095,7 @@ func (s *store) duplicatesOf(ctx context.Context, short string) ([]Frame, error)
 	}
 	var out []Frame
 	for _, t := range correlations {
-		f, err := s.RecentFrames(ctx, FrameQuery{CorrelationPrefix: t, Limit: 1})
+		f, err := s.recentFrames(ctx, FrameQuery{CorrelationPrefix: t, Limit: 1})
 		if err != nil {
 			return nil, err
 		}
@@ -998,7 +1106,9 @@ func (s *store) duplicatesOf(ctx context.Context, short string) ([]Frame, error)
 
 // VerdictCounts sums a relay's judgements by verdict.
 func (s *store) VerdictCounts(ctx context.Context, relay string) (map[string]int, error) {
-	rows, err := s.db.QueryContext(ctx,
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rows, err := s.reader().QueryContext(ctx,
 		`SELECT verdict, COUNT(*) FROM frames WHERE relay = ? AND verdict != '' GROUP BY verdict`,
 		relay)
 	if err != nil {
@@ -1020,9 +1130,11 @@ func (s *store) VerdictCounts(ctx context.Context, relay string) (map[string]int
 // CountFrames says how many rows match, the cap notwithstanding — the
 // number a capped listing owes its reader when the window held more.
 func (s *store) CountFrames(ctx context.Context, fq FrameQuery) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	q, args := fq.query(`SELECT COUNT(*) FROM frames WHERE 1=1`)
 	var n int
-	err := s.db.QueryRowContext(ctx, q, args...).Scan(&n)
+	err := s.reader().QueryRowContext(ctx, q, args...).Scan(&n)
 	return n, err
 }
 
@@ -1031,6 +1143,8 @@ func (s *store) CountFrames(ctx context.Context, fq FrameQuery) (int, error) {
 // ever recorded with matches nothing, so this is the only list worth
 // offering to someone choosing one.
 func (s *store) FrameVocabulary(ctx context.Context) (types, verdicts []string, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if types, err = s.distinct(ctx,
 		`SELECT DISTINCT ptype FROM frames WHERE ptype != '' ORDER BY 1`); err != nil {
 		return nil, nil, err
@@ -1044,7 +1158,7 @@ func (s *store) FrameVocabulary(ctx context.Context) (types, verdicts []string, 
 
 // distinct reads one column of values.
 func (s *store) distinct(ctx context.Context, query string) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, query)
+	rows, err := s.reader().QueryContext(ctx, query)
 	if err != nil {
 		return nil, err
 	}
@@ -1064,7 +1178,9 @@ func (s *store) distinct(ctx context.Context, query string) ([]string, error) {
 // any table that carries one — configuration is not consulted, so a
 // removed relay's archive stays addressable.
 func (s *store) Relays(ctx context.Context) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rows, err := s.reader().QueryContext(ctx, `
 		SELECT relay FROM frames
 		UNION SELECT relay FROM relay_states
 		UNION SELECT relay FROM noise
@@ -1092,12 +1208,20 @@ func (s *store) Relays(ctx context.Context) ([]string, error) {
 
 // FrameCount is the journal's current size.
 func (s *store) FrameCount(ctx context.Context) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM frames`).Scan(&n)
+	err := s.reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM frames`).Scan(&n)
 	return n, err
 }
 
-func (s *store) Close() error { return s.db.Close() }
+// Close commits what the batch still holds, then closes the journal.
+func (s *store) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.commitLocked()
+	return errors.Join(err, s.db.Close())
+}
 
 // prefixRange turns a string prefix into a half-open range: every
 // string starting with the prefix sorts in [prefix, next), where next
@@ -1126,27 +1250,21 @@ type Sent struct {
 }
 
 // recordSent journals one emission and the sliding-hour metric derived
-// from it in one transaction. A ledger row without its metric — or a
-// metric without the ledger row that proves it — is not a valid event.
+// from it as one event. A ledger row without its metric — or a metric
+// without the ledger row that proves it — is not a valid event.
 func (s *store) recordSent(ctx context.Context, at time.Time, relay, correlationID, kind string,
 	airtime time.Duration, powerDBm int8, shadow bool, window time.Duration,
 ) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO tx (at_ms, relay, corr, kind, airtime_ms, power_dbm, shadow)
-		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		at.UnixMilli(), relay, correlationID, kind,
-		float64(airtime)/float64(time.Millisecond), powerDBm, shadow); err != nil {
-		return err
-	}
-	if err := insertMetricWith(ctx, tx, "tx_airtime", relay, at, window.Seconds()); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return s.write(ctx, func(ex sqlExecer) error {
+		if _, err := ex.ExecContext(ctx,
+			`INSERT INTO tx (at_ms, relay, corr, kind, airtime_ms, power_dbm, shadow)
+			 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			at.UnixMilli(), relay, correlationID, kind,
+			float64(airtime)/float64(time.Millisecond), powerDBm, shadow); err != nil {
+			return err
+		}
+		return insertMetricWith(ctx, ex, "tx_airtime", relay, at, window.Seconds())
+	})
 }
 
 // SentFor lists the emissions of one correlation, oldest first. The
@@ -1154,8 +1272,10 @@ func (s *store) recordSent(ctx context.Context, at time.Time, relay, correlation
 // line addresses its rows, exactly as it does for receptions, and a
 // full id is simply a prefix of itself.
 func (s *store) SentFor(ctx context.Context, correlationPrefix string) ([]Sent, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	lo, hi := prefixRange(correlationPrefix)
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.reader().QueryContext(ctx,
 		`SELECT at_ms, relay, kind, airtime_ms, power_dbm, shadow
 		 FROM tx WHERE corr >= ? AND corr < ? ORDER BY at_ms`, lo, hi)
 	if err != nil {
@@ -1180,7 +1300,9 @@ func (s *store) SentFor(ctx context.Context, correlationPrefix string) ([]Sent, 
 // TxSince lists emissions since an instant, oldest first — what the
 // airtime window needs to resume where a restart left it.
 func (s *store) TxSince(ctx context.Context, since time.Time) ([]Sent, error) {
-	rows, err := s.db.QueryContext(ctx,
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rows, err := s.reader().QueryContext(ctx,
 		`SELECT at_ms, relay, kind, airtime_ms, power_dbm, shadow
 		 FROM tx WHERE at_ms >= ? ORDER BY at_ms`, since.UnixMilli())
 	if err != nil {
@@ -1205,29 +1327,24 @@ func (s *store) TxSince(ctx context.Context, since time.Time) ([]Sent, error) {
 // recordTxDrop tallies one refused emission by reason — bounded rows,
 // like the corrupt tally.
 // recordTxDrop journals one refused emission — the event with its
-// correlation, and the by-reason tally — in one transaction, so the
-// aggregate can never disagree with the events it summarises. The
-// events answer "what happened to corr X"; the tally answers "what
-// does this site lose to".
+// correlation, and the by-reason tally — as one event, so the aggregate
+// can never disagree with the events it summarises. The events answer
+// "what happened to corr X"; the tally answers "what does this site
+// lose to".
 func (s *store) recordTxDrop(ctx context.Context, at time.Time, relay, correlationID, reason, kind string) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
+	return s.write(ctx, func(ex sqlExecer) error {
+		if _, err := ex.ExecContext(ctx,
+			`INSERT INTO tx_drop_events (at_ms, relay, corr, reason, kind) VALUES (?, ?, ?, ?, ?)`,
+			at.UnixMilli(), relay, correlationID, reason, kind); err != nil {
+			return err
+		}
+		_, err := ex.ExecContext(ctx,
+			`INSERT INTO tx_drops (relay, reason, count, last_at_ms) VALUES (?, ?, 1, ?)
+			 ON CONFLICT(relay, reason) DO UPDATE SET
+			   count = count + 1, last_at_ms = excluded.last_at_ms`,
+			relay, reason, at.UnixMilli())
 		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO tx_drop_events (at_ms, relay, corr, reason, kind) VALUES (?, ?, ?, ?, ?)`,
-		at.UnixMilli(), relay, correlationID, reason, kind); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO tx_drops (relay, reason, count, last_at_ms) VALUES (?, ?, 1, ?)
-		 ON CONFLICT(relay, reason) DO UPDATE SET
-		   count = count + 1, last_at_ms = excluded.last_at_ms`,
-		relay, reason, at.UnixMilli()); err != nil {
-		return err
-	}
-	return tx.Commit()
+	})
 }
 
 // TxDropEvent is one refused emission, as the journal remembers it.
@@ -1242,8 +1359,10 @@ type TxDropEvent struct {
 // DropsFor lists the refusals recorded under one correlation prefix,
 // oldest first — the missing half of the heard → judged → sent chain.
 func (s *store) DropsFor(ctx context.Context, correlationPrefix string) ([]TxDropEvent, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	lo, hi := prefixRange(correlationPrefix)
-	rows, err := s.db.QueryContext(ctx,
+	rows, err := s.reader().QueryContext(ctx,
 		`SELECT at_ms, relay, corr, reason, kind FROM tx_drop_events
 		  WHERE corr >= ? AND corr < ? ORDER BY at_ms`, lo, hi)
 	if err != nil {
@@ -1273,7 +1392,9 @@ type TxDrop struct {
 
 // TxDrops lists the refusal tallies, most recent first.
 func (s *store) TxDrops(ctx context.Context) ([]TxDrop, error) {
-	rows, err := s.db.QueryContext(ctx,
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rows, err := s.reader().QueryContext(ctx,
 		`SELECT relay, reason, count, last_at_ms FROM tx_drops ORDER BY last_at_ms DESC`)
 	if err != nil {
 		return nil, err
