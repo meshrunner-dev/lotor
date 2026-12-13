@@ -296,26 +296,11 @@ func (s *service) persistLocked(ctx context.Context, before persistedState) erro
 		return nil
 	}
 	after := s.snapshotLocked()
-	beforeRaw, err := json.Marshal(before) //nolint:gosec // this state deliberately owns the imported identity
-	if err != nil {
+	afterRaw, changed, err := marshalChange(before, after)
+	if err != nil || !changed {
 		return err
 	}
-	afterRaw, err := json.Marshal(after) //nolint:gosec // persistence is the companion import contract
-	if err != nil {
-		return err
-	}
-	if string(beforeRaw) == string(afterRaw) {
-		return nil
-	}
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	// Every caller owns stateMu before mu. Releasing only mu keeps durable
-	// mutations ordered while allowing Info, RF accounting and manager radio
-	// attachment to proceed during a slow fsync.
-	s.mu.Unlock()
-	err = s.stateStore.SaveStationState(ctx, s.name, afterRaw)
-	s.mu.Lock()
-	if err != nil {
+	if err := s.saveLocked(ctx, afterRaw); err != nil {
 		oldWaveform := before.Waveform.radio()
 		s.restoreLocked(before)
 		if s.binding != nil && oldWaveform != after.Waveform.radio() {
@@ -324,4 +309,78 @@ func (s *service) persistLocked(ctx context.Context, before persistedState) erro
 		return err
 	}
 	return nil
+}
+
+// persistLaterLocked leaves a change for the next commit. What the air
+// teaches and what the mailbox holds risk one commit interval to a power
+// cut, as the journal does, and the whole state is written once per
+// interval at most.
+func (s *service) persistLaterLocked(ctx context.Context, before persistedState) error {
+	if s.commitInterval <= 0 {
+		return s.persistLocked(ctx, before)
+	}
+	if s.stateStore == nil {
+		return nil
+	}
+	_, changed, err := marshalChange(before, s.snapshotLocked())
+	s.unsaved = s.unsaved || changed
+	return err
+}
+
+// marshalChange encodes after and says whether it differs from before.
+func marshalChange(before, after persistedState) ([]byte, bool, error) {
+	beforeRaw, err := json.Marshal(before) //nolint:gosec // this state deliberately owns the imported identity
+	if err != nil {
+		return nil, false, err
+	}
+	afterRaw, err := json.Marshal(after) //nolint:gosec // persistence is the companion import contract
+	if err != nil {
+		return nil, false, err
+	}
+	return afterRaw, string(beforeRaw) != string(afterRaw), nil
+}
+
+func (s *service) runCommits(ctx context.Context) {
+	ticker := time.NewTicker(s.commitInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.commitState(ctx)
+		}
+	}
+}
+
+func (s *service) commitState(ctx context.Context) {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.unsaved || s.stateStore == nil {
+		return
+	}
+	raw, err := json.Marshal(s.snapshotLocked()) //nolint:gosec // persistence is the companion import contract
+	if err == nil {
+		err = s.saveLocked(ctx, raw)
+	}
+	if err != nil {
+		s.log.Error("station state commit failed", zap.Error(err))
+	}
+}
+
+func (s *service) saveLocked(ctx context.Context, raw []byte) error {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	// Every caller owns stateMu before mu. Releasing only mu keeps durable
+	// mutations ordered while allowing Info, RF accounting and manager radio
+	// attachment to proceed during a slow fsync.
+	s.mu.Unlock()
+	err := s.stateStore.SaveStationState(ctx, s.name, raw)
+	s.mu.Lock()
+	if err == nil {
+		s.unsaved = false
+	}
+	return err
 }

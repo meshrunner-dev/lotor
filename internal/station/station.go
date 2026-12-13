@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"sort"
 	"sync"
+	"time"
 
 	"go.uber.org/zap"
 
@@ -97,8 +98,11 @@ type Spec struct {
 	Log      *zap.Logger
 	Build    version.Info
 	State    StateStore
-	TX       TXPolicy
-	Bus      *bus.Bus
+	// CommitInterval is how long State may lag the station, orders aside:
+	// an order is written before it is answered. Zero writes each change.
+	CommitInterval time.Duration
+	TX             TXPolicy
+	Bus            *bus.Bus
 }
 
 // Builder constructs and validates one station protocol implementation.

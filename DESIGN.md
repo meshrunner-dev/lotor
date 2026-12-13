@@ -277,6 +277,10 @@ The station implements the current reference companion protocol on its
 dedicated TCP stream, with one application connected at a time. The
 application's announced protocol level selects the legacy or v3 mailbox
 layout at message reception, and the encoded mailbox entry is durable.
+What the air brings — mailbox entries, adverts, learned paths — and the
+application's deliveries reach the disk at the next commit, every
+`system.commit_interval`; a companion order is written before it is
+answered.
 Room contacts also persist their signed-message synchronisation cursor;
 login and keep-alive carry it exactly as the reference does. Requests to
 unknown anonymous peers use the reference's eight reserved, in-memory

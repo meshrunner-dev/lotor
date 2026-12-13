@@ -11,6 +11,43 @@ import (
 	"meshrunner.dev/pkg/meshcore/companion"
 )
 
+func TestStationShutdownCommitsWhatWaited(t *testing.T) {
+	store := &memoryStationState{}
+	spec := testSpec(t)
+	spec.State = store
+	spec.CommitInterval = time.Hour
+	built, err := build(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := requireService(t, built)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- svc.Run(ctx) }()
+	awaitListener(t, svc)
+	svc.enqueueMailbox(t.Context(), companion.ContactMessageV3{Text: "waiting"})
+	if len(store.state) != 0 {
+		t.Fatal("mailbox reached the store before the commit")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Run did not return")
+	}
+	built, err = build(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := requireService(t, built).mailbox; len(got) != 1 {
+		t.Fatalf("shutdown lost the waiting mailbox entry: % X", got)
+	}
+}
+
 func TestStationShutdownJoinsCommandsFromReplacedClients(t *testing.T) {
 	store := &blockingStationState{started: make(chan struct{}), release: make(chan struct{})}
 	var release sync.Once

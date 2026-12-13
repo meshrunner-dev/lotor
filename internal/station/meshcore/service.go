@@ -224,7 +224,8 @@ func build(spec station.Spec) (station.Service, error) {
 		name: spec.Name, listen: spec.Listen, radioName: spec.Radio,
 		p: p, id: id, log: log, buildVersion: spec.Build.Version,
 		channels: factoryChannels(), contacts: make(map[[mesh.PubKeySize]byte]contactEntry),
-		state: station.StateStarting, stateStore: spec.State, txPolicy: spec.TX, bus: spec.Bus,
+		state: station.StateStarting, stateStore: spec.State, commitInterval: spec.CommitInterval,
+		txPolicy: spec.TX, bus: spec.Bus,
 		rfWake: make(chan struct{}, 1), startedAt: time.Now(),
 		pushes:      make(chan companionPush, pushQueueDepth),
 		connections: make(map[[mesh.PubKeySize]byte]remoteConnection),
@@ -369,6 +370,11 @@ type service struct {
 	connections  map[[mesh.PubKeySize]byte]remoteConnection
 	advertPaths  [16]advertPath
 	factoryState persistedState
+
+	// unsaved says the state holds changes the next commit writes; stateMu
+	// guards it.
+	unsaved        bool
+	commitInterval time.Duration
 }
 
 func (s *service) Run(ctx context.Context) error {
@@ -388,6 +394,9 @@ func (s *service) Run(ctx context.Context) error {
 	var workers sync.WaitGroup
 	workers.Go(func() { s.runRF(runCtx) })
 	workers.Go(func() { s.runPushes(runCtx) })
+	if s.commitInterval > 0 {
+		workers.Go(func() { s.runCommits(runCtx) })
+	}
 	stop := context.AfterFunc(runCtx, func() { s.closeIO() })
 	defer func() {
 		cancelRun()
@@ -399,6 +408,7 @@ func (s *service) Run(ctx context.Context) error {
 		// its state or build a successor. An accept failure cancels the
 		// RF and push workers as well as ordinary daemon shutdown does.
 		workers.Wait()
+		s.commitState(context.WithoutCancel(ctx))
 		if ctx.Err() != nil {
 			s.setLifecycle(station.StateStopped, nil)
 		}
@@ -605,7 +615,11 @@ func (s *service) handle(ctx context.Context, cmd companion.Command) []companion
 	before := s.snapshotLocked()
 	beforeAdvertPaths := s.advertPaths
 	responses := s.handleMutation(cmd)
-	if err := s.persistLocked(ctx, before); err != nil {
+	persist := s.persistLocked
+	if cmd.Code() == companion.CommandSyncNextMessage {
+		persist = s.persistLaterLocked
+	}
+	if err := persist(ctx, before); err != nil {
 		s.advertPaths = beforeAdvertPaths
 		s.log.Error("companion state persistence failed", zap.Error(err))
 		s.mu.Unlock()

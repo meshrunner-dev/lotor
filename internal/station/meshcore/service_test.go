@@ -590,6 +590,43 @@ func (m *memoryStationState) SaveStationState(_ context.Context, _ string, state
 	return nil
 }
 
+func TestTheMailboxWaitsForTheCommitAndOrdersDoNot(t *testing.T) {
+	store := &memoryStationState{}
+	spec := testSpec(t)
+	spec.State = store
+	spec.CommitInterval = time.Hour
+	restored := func() *service {
+		t.Helper()
+		built, err := build(spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return requireService(t, built)
+	}
+	svc := restored()
+	svc.enqueueMailbox(t.Context(), companion.ContactMessageV3{Text: "waiting"})
+	if got := restored().mailbox; len(got) != 0 {
+		t.Fatalf("mailbox reached the store before the commit: % X", got)
+	}
+	_ = svc.handle(t.Context(), companion.SetAdvertName{Name: "Ordered"})
+	if got := restored(); got.p.NodeName != "Ordered" || len(got.mailbox) != 1 {
+		t.Fatalf("order stored name %q and %d mailbox entries, want it and the waiting one",
+			got.p.NodeName, len(got.mailbox))
+	}
+	_ = svc.handle(t.Context(), companion.SimpleCommand{Kind: companion.CommandSyncNextMessage})
+	if got := restored().mailbox; len(got) != 1 {
+		t.Fatalf("delivery reached the store before the commit: % X", got)
+	}
+	svc.commitState(t.Context())
+	if got := restored().mailbox; len(got) != 0 {
+		t.Fatalf("commit kept a delivered message: % X", got)
+	}
+	_ = svc.handle(t.Context(), companion.SimpleCommand{Kind: companion.CommandSyncNextMessage})
+	if svc.unsaved {
+		t.Fatal("an empty sync left the state to commit")
+	}
+}
+
 func TestCompanionPreferencesSurviveStationRestart(t *testing.T) {
 	store := &memoryStationState{}
 	spec := testSpec(t)

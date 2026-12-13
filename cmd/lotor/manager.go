@@ -947,7 +947,8 @@ func (m *manager) startStation(ctx context.Context, name string) {
 	svc, err := builder.Build(station.Spec{
 		Name: name, Protocol: sc.Protocol, Listen: sc.Listen, Radio: sc.Radio,
 		Config: cfg, Log: m.log.With(zap.String("station", name)),
-		Build: buildInfo, State: m.store, TX: hostPolicy(sc.Host()), Bus: m.bus,
+		Build: buildInfo, State: m.store, CommitInterval: m.file.System.CommitEvery(),
+		TX: hostPolicy(sc.Host()), Bus: m.bus,
 	})
 	if err != nil {
 		failed(err, "assembly")

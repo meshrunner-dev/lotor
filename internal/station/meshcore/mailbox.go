@@ -78,7 +78,7 @@ func (s *service) enqueueContactMailbox(ctx context.Context, publicKey [mesh.Pub
 	result, encodeErr := s.enqueueMailboxLocked(response, corr)
 	var err error
 	if result.accepted || changed {
-		err = s.persistLocked(ctx, before)
+		err = s.persistLaterLocked(ctx, before)
 	}
 	s.mu.Unlock()
 	if err != nil {

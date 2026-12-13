@@ -223,7 +223,7 @@ func (s *service) receiveAdvert(ctx context.Context, packet *mesh.Packet) {
 	before := s.snapshotLocked()
 	result, err := s.storeAdvert(packet, true)
 	if err == nil && result.stored {
-		err = s.persistLocked(ctx, before)
+		err = s.persistLaterLocked(ctx, before)
 	}
 	var responses []companion.Response
 	if err == nil {
@@ -513,7 +513,7 @@ func (s *service) storeContactPath(ctx context.Context, publicKey [mesh.PubKeySi
 	copy(entry.info.Path[:], path.Path)
 	entry.info.LastModifiedUnix = s.uniqueTimestampLocked()
 	s.contacts[publicKey] = entry
-	if err := s.persistLocked(ctx, before); err != nil {
+	if err := s.persistLaterLocked(ctx, before); err != nil {
 		s.log.Error("station contact path persistence failed", zap.Error(err))
 		return false
 	}
@@ -647,7 +647,7 @@ func (s *service) enqueueMailbox(ctx context.Context, response companion.Respons
 	result, encodeErr := s.enqueueMailboxLocked(response, correlationFromContext(ctx))
 	var err error
 	if result.accepted {
-		err = s.persistLocked(ctx, before)
+		err = s.persistLaterLocked(ctx, before)
 	}
 	s.mu.Unlock()
 	if encodeErr != nil {
