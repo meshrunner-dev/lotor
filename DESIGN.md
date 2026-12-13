@@ -281,6 +281,9 @@ What the air brings — mailbox entries, adverts, learned paths — and the
 application's deliveries reach the disk at the next commit, every
 `system.commit_interval`; a companion order is written before it is
 answered.
+The raw reception log carries every packet whole, where the reference's
+176-byte frame drops those over 173 bytes: the stream's length field
+allows it, and a long packet still reaches the application with its path.
 Room contacts also persist their signed-message synchronisation cursor;
 login and keep-alive carry it exactly as the reference does. Requests to
 unknown anonymous peers use the reference's eight reserved, in-memory

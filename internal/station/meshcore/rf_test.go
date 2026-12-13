@@ -906,6 +906,49 @@ func TestHandedOverFrameKeepsItsPushButNotTheAirAccount(t *testing.T) {
 	}
 }
 
+// The reference logs no packet over 173 bytes; the stream carries a
+// long one whole, path included.
+func TestLongReceptionReachesTheApplicationWhole(t *testing.T) {
+	built, err := build(testSpec(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := requireService(t, built)
+	stationSide, appSide := net.Pipe()
+	defer stationSide.Close()
+	defer appSide.Close()
+	svc.mu.Lock()
+	svc.client, svc.generation = stationSide, 1
+	svc.mu.Unlock()
+	writerCtx, cancelWriter := context.WithCancel(t.Context())
+	defer cancelWriter()
+	go svc.runPushes(writerCtx)
+
+	group, err := mesh.NewGroupChannel(bytes.Repeat([]byte{7}, 16))
+	if err != nil {
+		t.Fatal(err)
+	}
+	packet, err := mesh.BuildGroupDatagram(mesh.PayloadTypeGrpTxt, group,
+		mesh.BuildGroupText(time.Unix(1_800_000_000, 0), "bob", string(bytes.Repeat([]byte{'x'}, 140))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	packet.SetPathHashSizeAndCount(1, 30)
+	packet.Path = bytes.Repeat([]byte{9}, 30)
+	raw, _ := packet.MarshalBinary()
+	if 3+len(raw) <= companion.MaxPayload {
+		t.Fatalf("a %d-byte packet fits the reference's frame", len(raw))
+	}
+	svc.processRF(t.Context(), radio.Frame{Payload: raw, SNR: 2, RSSI: -100})
+	if err := appSide.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	frame, err := companion.ReadFrame(appSide, companion.ToApplication)
+	if err != nil || frame.Payload[0] != byte(companion.PushLogRXData) || !bytes.Equal(frame.Payload[3:], raw) {
+		t.Fatalf("raw push = % X, %v", frame.Payload, err)
+	}
+}
+
 // A CRC refusal is traffic, not a reception: it earns its place in
 // the error tally and nowhere else. The reference gates logRxRaw on a
 // payload it could read, and the measurement it would report belongs

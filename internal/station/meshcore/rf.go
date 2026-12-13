@@ -211,7 +211,7 @@ func (s *service) pushRawReception(frame radio.Frame) {
 	body := make([]byte, 0, 2+len(frame.Payload))
 	body = append(body, mesh.EncodeSNR(frame.SNR), byte(int8(math.Round(frame.RSSI))))
 	body = append(body, frame.Payload...)
-	if 1+len(body) <= companion.MaxPayload {
+	if 1+len(body) <= companion.MaxRawLogPayload {
 		s.push(companion.Push{Code: companion.PushLogRXData, Body: body}, frame.Correlation)
 	}
 }
